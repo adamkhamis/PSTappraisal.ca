@@ -106,18 +106,22 @@ function uploadsWithMessages(req, res, next) {
 app.post('/api/submit', uploadsWithMessages, async (req, res) => {
   const b = req.body;
   const missing = REQUIRED.filter((k) => !String(b[k] || '').trim());
-  if (missing.length) return res.status(400).json({ error: 'Please fill in: ' + missing.join(', ') });
-  if (!/^[A-HJ-NPR-Z0-9]{17}$/i.test(b.vin.trim())) return res.status(400).json({ error: 'VIN must be 17 characters (no I, O or Q).' });
+  if (missing.length) return res.status(400).json({ error: 'Please fill in: ' + missing.join(', '), field: true });
+  if (!/^[A-HJ-NPR-Z0-9]{17}$/i.test(b.vin.trim())) return res.status(400).json({ error: 'VIN must be 17 characters (no I, O or Q).', field: true });
   const files = req.files || {};
+  const byEmail = b.photos_by_email === '1'; // customer chose to email the photos instead of uploading
+  if (!byEmail) {
   const missingUploads = UPLOAD_GROUPS.filter((g) => g.required && !(files[g.key] || []).length).map((g) => g.label);
   if (missingUploads.length) return res.status(400).json({ error: 'Please add: ' + missingUploads.join('; ') + '.' });
   const vehiclePhotos = (files.vehicle || []).length;
   if (vehiclePhotos < 4) return res.status(400).json({ error: 'Please add at least 4 vehicle photos: front, back, a side and the odometer.' });
-  if (!b.agree) return res.status(400).json({ error: 'Please confirm the declaration.' });
-  if (b.registered === 'yes' && !b.registered_date) return res.status(400).json({ error: 'Please enter the date you registered the vehicle.' });
+  }
+  if (!b.agree) return res.status(400).json({ error: 'Please confirm the declaration.', field: true });
+  if (b.registered === 'yes' && !b.registered_date) return res.status(400).json({ error: 'Please enter the date you registered the vehicle.', field: true });
 
-  const { name, email, agree, ...data } = b;
+  const { name, email, agree, photos_by_email, ...data } = b;
   data.province = 'BC';
+  if (byEmail) data.photos_by_email = true;
   // Store numbers plainly, whatever way they were typed ("150,000 km" → 150000, "$8,200.00" → 8200).
   for (const [k, label] of [['odometer', 'odometer reading'], ['purchase_price', 'purchase price'], ['black_book', 'Black Book value'], ['pst_paid', 'PST paid']]) {
     if (data[k] === undefined || String(data[k]).trim() === '') { delete data[k]; continue; }
@@ -132,7 +136,7 @@ app.post('/api/submit', uploadsWithMessages, async (req, res) => {
   const stripe = getStripe();
   if (!stripe) {
     paid(sub.ref);
-    return res.json({ url: `/thank-you?ref=${sub.ref}` });
+    return res.json({ url: `/thank-you?ref=${sub.ref}${byEmail ? '&photos=email' : ''}` });
   }
   const p = pricing();
   try {
@@ -185,7 +189,8 @@ app.get('/success', async (req, res) => {
   try {
     const session = await stripe.checkout.sessions.retrieve(String(req.query.session_id));
     if (session.payment_status === 'paid') paid(session.client_reference_id);
-    res.redirect(`/thank-you?ref=${encodeURIComponent(session.client_reference_id)}`);
+    const sub = db.byRef(session.client_reference_id);
+    res.redirect(`/thank-you?ref=${encodeURIComponent(session.client_reference_id)}${sub && sub.data.photos_by_email ? '&photos=email' : ''}`);
   } catch {
     res.redirect('/');
   }
@@ -256,7 +261,7 @@ app.get('/admin', (req, res) => {
       <td><a href="/admin/sub/${s.id}">${esc(s.ref)}</a></td>
       <td>${esc(s.created_at.slice(0, 16))}</td>
       <td>${esc(s.name)}<br><small>${esc(s.email)}</small></td>
-      <td><a href="/admin/sub/${s.id}">${esc(vehicle(s.data))}</a><br><small>${esc(s.data.condition)} · ${s.photos.length} files</small><br>${regLabel(s.data)}${s.data.payment_method === 'etransfer' ? ' <span class="badge etransfer">e-Transfer</span>' : ''}</td>
+      <td><a href="/admin/sub/${s.id}">${esc(vehicle(s.data))}</a><br><small>${esc(s.data.condition)} · ${s.photos.length} files</small><br>${regLabel(s.data)}${s.data.payment_method === 'etransfer' ? ' <span class="badge etransfer">e-Transfer</span>' : ''}${s.data.photos_by_email ? ' <span class="badge photos-email">Photos by email</span>' : ''}</td>
       <td>${esc(toNumber(s.data.odometer).toLocaleString())} ${esc(s.data.odometer_unit || 'km')}</td>
       <td>${money(s.data.purchase_price)}</td>
       <td>${status === 'paid' ? approveForm(s, true) : status === 'completed' ? money(s.appraised_value) : markReceivedForm(s)}</td>
@@ -275,6 +280,7 @@ app.get('/admin/sub/:id', (req, res) => {
     ${d.admin_notes ? `<div class="admin-notes"><b>Internal notes</b><p>${esc(d.admin_notes)}</p></div>` : ''}
     <h1>${esc(vehicle(d))} <span class="badge ${s.status}">${STATUS_LABEL[s.status]}</span></h1>
     ${req.query.err ? `<p class="warn">${esc(req.query.err)}</p>` : ''}
+    ${d.photos_by_email ? `<p class="admin-notes"><b>Photos coming by email.</b> The customer chose to email their photos. When they arrive, add them with <a href="/admin/sub/${s.id}/edit">Edit order / add photos</a>.</p>` : ''}
     ${d.payment_method === 'etransfer' ? `<p class="muted">Created in the admin portal · payment by e-Transfer (${esc(etransferAmount())})</p>` : ''}
     <p class="muted">${esc(s.ref)} · submitted ${esc(s.created_at)}${s.paid_at ? ' · paid ' + esc(s.paid_at) : ''}${s.completed_at ? ' · sent ' + esc(s.completed_at) : ''}</p>
     <div class="detail">

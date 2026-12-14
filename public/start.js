@@ -33,37 +33,66 @@ document.querySelectorAll('.up-box').forEach((box) => {
   input.addEventListener('change', () => { picked[key].push(...input.files); input.value = ''; draw(); });
 });
 
-const showError = (text) => { err.textContent = text; err.hidden = false; err.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+// Shows an error. With offerEmail, also offers to send the order without files and email the photos instead.
+function showError(text, offerEmail = false) {
+  err.innerHTML = '';
+  const p = document.createElement('p');
+  p.textContent = text;
+  err.appendChild(p);
+  if (offerEmail) {
+    const box = document.createElement('div');
+    box.className = 'email-instead';
+    box.innerHTML = '<p><b>Having trouble with the photos?</b> Continue without them and email them to us after you pay. Your order number will be on the next page.</p>';
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn';
+    b.textContent = 'Email my photos instead and continue';
+    b.onclick = () => submitOrder(false);
+    box.appendChild(b);
+    err.appendChild(box);
+  }
+  err.hidden = false;
+  err.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
 
-form.addEventListener('submit', async (e) => {
+form.addEventListener('submit', (e) => {
   e.preventDefault();
   err.hidden = true;
   if (!form.checkValidity()) return form.reportValidity();
   const missing = [...document.querySelectorAll('.up-box[data-required]')].filter((b) => !picked[b.dataset.group].length);
-  if (missing.length) { missing.forEach((b) => b.classList.add('missing')); return showError('Please add: ' + missing.map((b) => b.querySelector('b').textContent).join('; ') + '.'); }
-  if (picked.vehicle.length < 4) return showError('Please add at least 4 vehicle photos: front, back, a side and the odometer.');
+  if (missing.length) { missing.forEach((b) => b.classList.add('missing')); return showError('Please add: ' + missing.map((b) => b.querySelector('b').textContent).join('; ') + '.', true); }
+  if (picked.vehicle.length < 4) return showError('Please add at least 4 vehicle photos: front, back, a side and the odometer.', true);
+  submitOrder(true);
+});
+
+// withPhotos = false sends the order without any files; the customer emails them instead.
+async function submitOrder(withPhotos) {
+  if (!form.checkValidity()) return form.reportValidity();
   const btn = form.querySelector('button[type=submit]');
-  const label = btn.innerHTML;
+  const label = btn.dataset.label || (btn.dataset.label = btn.innerHTML);
   const status = (t) => { btn.textContent = t; };
   btn.disabled = true;
+  err.hidden = true;
   try {
-    status('Preparing photos…');
+    status(withPhotos ? 'Preparing photos…' : 'Sending your order…');
     const body = new FormData(form);
     for (const [key, files] of Object.entries(picked)) {
       body.delete(key);
+      if (!withPhotos) continue;
       for (const f of files) {
         const out = await shrink(f);
         body.append(key, out, out === f ? f.name : f.name.replace(/\.[^.]+$/, '') + '.jpg');
       }
     }
+    if (!withPhotos) body.append('photos_by_email', '1');
     if (form.registered.value !== 'yes') { body.delete('registered_date'); body.delete('pst_paid'); }
     const json = await upload(body, (pct) => status(pct < 100 ? `Uploading… ${pct}%` : 'Opening secure payment…'));
     location.href = json.url;
   } catch (ex) {
-    showError(ex.message);
+    // Offer the email route for anything to do with sending files; not for a form field the customer needs to fix.
+    showError(ex.message, withPhotos && ex.offerEmail !== false);
     btn.disabled = false; btn.innerHTML = label;
   }
-});
+}
 if (location.search.includes('cancelled')) showError("Payment was cancelled. Your details are saved, so you can try again.");
 
 // VIN lookup: once 17 valid characters are typed, fill in year, make, model and trim from NHTSA's free
@@ -131,7 +160,9 @@ function upload(body, onProgress) {
       try { json = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300 && json.url) return resolve(json);
       if (xhr.status === 413) return reject(new Error('Your photos are too large to upload together. Try removing a few, or call us at 604.635.3867.'));
-      reject(new Error(json.error || `Something went wrong (error ${xhr.status}). Please try again, or call us at 604.635.3867.`));
+      const e = new Error(json.error || `Something went wrong (error ${xhr.status}). Please try again, or call us at 604.635.3867.`);
+      if (xhr.status === 400 && json.field) e.offerEmail = false; // a form field to fix, not a photo problem
+      reject(e);
     };
     const fail = (msg) => () => reject(new Error(msg));
     xhr.onerror = fail('The connection dropped while sending your order. Please check your internet and try again.');

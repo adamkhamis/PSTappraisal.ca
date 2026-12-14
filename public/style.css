@@ -475,3 +475,11 @@ small .badge, td .badge { display:inline-block; margin-top:4px; }
 .edit-file .pdf { display:grid; place-items:center; aspect-ratio:4/3; background:var(--tint); border-radius:6px; font-weight:800; color:#b3261e; }
 .edit-file span { display:flex; gap:6px; align-items:center; font-size:.85rem; } .edit-file input { width:auto; }
 .edit-file small { color:var(--muted); font-size:.75rem; }
+
+/* "Email my photos instead" option on the order form, and the thank-you instructions */
+#err p { margin:0; }
+.email-instead { margin-top:12px; padding-top:12px; border-top:1px solid rgba(138,28,18,.2); display:grid; gap:10px; color:var(--ink); }
+.email-instead .btn { justify-self:start; }
+.email-photos-box { background:#fff8e1; border:2px solid #f0dc9a; border-radius:16px; padding:28px; }
+.email-photos-box h2 { font-size:1.5rem; }
+.badge.photos-email { background:#fff3d1; color:#7a5a00; }
