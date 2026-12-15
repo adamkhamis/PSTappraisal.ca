@@ -31,11 +31,23 @@ const isConnected = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN) 
 const needsReconnect = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN) && !isConnected();
 
 // ---------- sign-in ----------
-const pendingStates = new Map(); // state → expiry, to check the sign-in really started here
+// The sign-in "state" is signed with the client secret and carries its own expiry, so whichever copy of
+// the app receives Microsoft's reply can check it (several copies may be running).
+const sign = (msg) => crypto.createHmac('sha256', String(e().ONEDRIVE_CLIENT_SECRET)).update(msg).digest('hex').slice(0, 32);
+function newState() {
+  const msg = `${Date.now() + 15 * 60 * 1000}.${crypto.randomBytes(8).toString('hex')}`;
+  return `${msg}.${sign(msg)}`;
+}
+function validState(state) {
+  const i = state.lastIndexOf('.');
+  if (i < 0) return false;
+  const msg = state.slice(0, i), sig = state.slice(i + 1);
+  const a = Buffer.from(sig), b = Buffer.from(sign(msg));
+  return a.length === b.length && crypto.timingSafeEqual(a, b) && Number(msg.split('.')[0]) > Date.now();
+}
 
 function authUrl() {
-  const state = crypto.randomBytes(16).toString('hex');
-  pendingStates.set(state, Date.now() + 15 * 60 * 1000);
+  const state = newState();
   const q = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, response_type: 'code', redirect_uri: redirectUri(), response_mode: 'query', scope: scopes(), state, prompt: 'select_account' });
   return `https://login.microsoftonline.com/${encodeURIComponent(tenant())}/oauth2/v2.0/authorize?${q}`;
 }
@@ -51,9 +63,7 @@ async function tokenRequest(params) {
 }
 
 async function finishSignIn(code, state) {
-  const expires = pendingStates.get(state);
-  pendingStates.delete(state);
-  if (!expires || expires < Date.now()) throw new Error('That sign-in link expired. Please click Connect OneDrive again.');
+  if (!validState(state)) throw new Error('That sign-in link expired. Please click Connect OneDrive again.');
   await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: redirectUri() });
   const me = await graph('GET', '/me');
   const appFolder = useAppFolder() ? await graph('GET', root()) : {}; // creates the app folder the first time

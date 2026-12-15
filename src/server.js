@@ -44,6 +44,8 @@ function getStripe() {
 if (!getStripe()) console.warn('[stripe] No Stripe secret key — TEST MODE: submissions are marked paid without charging.');
 
 const app = express();
+// Pick up settings saved by any other copy of the app before handling each request.
+app.use((req, res, next) => { settings.refresh(); next(); });
 
 // ---------- Stripe webhook (needs raw body, so it goes before express.json) ----------
 app.post('/webhook/stripe', express.raw({ type: 'application/json' }), (req, res) => {

@@ -60,28 +60,51 @@ GROUPS.push({ title: 'OneDrive backup', note: 'Saves every order to a folder in 
 const FIELDS = GROUPS.flatMap((g) => g.fields);
 const KEYS = new Set([...FIELDS.map((f) => f.key), 'SIGNATURE_IMAGE', 'ONEDRIVE_REFRESH_TOKEN', 'ONEDRIVE_ACCOUNT', 'ONEDRIVE_APP_FOLDER', 'ONEDRIVE_CONNECTED_ACCESS']);
 
+// Your host may run several copies of the app at once. Each copy re-reads data/settings.json whenever
+// the file has changed (refresh() runs on every request), and save() merges into the latest file, so a
+// change made through one copy is seen by all and never overwritten by an older copy.
 let saved = {};
+let seen = null; // mtime + size of the file we last read
+const fromEnv = {}; // what the server's own environment variables said, before any saved values
+
+function stamp() {
+  try { const st = fs.statSync(FILE); return `${st.mtimeMs}:${st.size}`; } catch { return 'none'; }
+}
+
+function readFile() {
+  try { saved = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { saved = {}; }
+  seen = stamp();
+}
 
 function load() {
-  try { saved = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { saved = {}; }
+  for (const k of KEYS) fromEnv[k] = process.env[k];
+  readFile();
   apply();
+}
+
+function refresh() {
+  if (stamp() !== seen) { readFile(); apply(); }
 }
 
 // Saved values override environment variables; defaults fill anything still empty.
 function apply() {
+  for (const k of KEYS) { if (fromEnv[k] === undefined) delete process.env[k]; else process.env[k] = fromEnv[k]; }
   for (const f of FIELDS) if (!process.env[f.key] && f.default) process.env[f.key] = f.default;
   for (const [k, v] of Object.entries(saved)) if (KEYS.has(k)) process.env[k] = v;
 }
 
 function save(changes) {
+  readFile(); // start from the latest file, which another copy may have just changed
   for (const [k, v] of Object.entries(changes)) {
     if (!KEYS.has(k)) continue;
-    if (v === null) { delete saved[k]; delete process.env[k]; } else saved[k] = String(v).trim();
+    if (v === null) delete saved[k]; else saved[k] = String(v).trim();
   }
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
-  fs.writeFileSync(FILE + '.tmp', JSON.stringify(saved, null, 1));
-  fs.renameSync(FILE + '.tmp', FILE);
+  const tmp = `${FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(saved, null, 1));
+  fs.renameSync(tmp, FILE);
+  seen = stamp();
   apply();
 }
 
-module.exports = { GROUPS, FIELDS, load, save, dir: path.dirname(FILE) };
+module.exports = { GROUPS, FIELDS, load, refresh, save, dir: path.dirname(FILE) };
