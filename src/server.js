@@ -23,11 +23,14 @@ function paid(ref) {
 
 // Saves the order to OneDrive in the background (if connected) and records how it went on the order.
 const onedrive = require('./onedrive');
+// Every appraisal you send is kept here: data/sent/<ref>/<date-time>/ (PDFs + a copy of the email).
+const SENT_DIR = path.join(settings.dir, 'sent');
+
 function backup(id, forms = [], full = false) {
   if (!onedrive.isConnected()) return Promise.resolve();
   const when = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
-  return onedrive.enqueue(() => onedrive.syncOrder(db.byId(id), { uploadsDir: UPLOADS, forms, full }))
-    .then((r) => db.update(id, { onedrive: { ok: true, at: when(), url: r.url, folder: r.folder, done: r.done } }))
+  return onedrive.enqueue(() => onedrive.syncOrder(db.byId(id), { uploadsDir: UPLOADS, sentDir: SENT_DIR, forms, full }))
+    .then((r) => db.update(id, { onedrive: { ok: true, at: when(), url: r.url, folder: r.folder, done: r.done, access: r.access } }))
     .catch((e) => { console.error('[onedrive]', id, e.message); db.update(id, { onedrive: { ok: false, at: when(), error: e.message } }); });
 }
 
@@ -316,6 +319,7 @@ app.get('/admin/sub/:id', (req, res) => {
         ${d.registered === 'yes' ? `<p class="muted">Already registered: the FIN 355/MV refund application ${fs.existsSync(path.join(__dirname, '..', 'templates', 'fin-355mv.pdf')) ? `will be filled in and attached (estimated refund ${money(refundEstimate(s, s.appraised_value ?? d.purchase_price))}).` : '<b class="warn">won\'t be attached. Upload it to templates/fin-355mv.pdf.</b>'}</p>` : ''}
       </section>
     </div>
+    ${sentHistory(s)}
     <h2>Photos and documents (${s.photos.length})</h2>
     ${uploadGroups(s.photos).map(({ label, items }) => `<h3 class="up-h">${esc(label)} <small>(${items.length})</small></h3>
     <div class="photos">${items.map((p) => p.pdf
@@ -545,6 +549,38 @@ app.post('/admin/sub/:id/edit', (req, res) => {
   });
 });
 
+// ---------- Sent history: a dated copy of every appraisal you send ----------
+function keepSentCopy(s, value, forms) {
+  const d = new Date(Date.now() - new Date().getTimezoneOffset() * 60000); // server's local time
+  const stamp = d.toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '');
+  const dir = path.join(SENT_DIR, s.ref, stamp);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const files = forms.map((f) => { fs.writeFileSync(path.join(dir, f.filename), f.content); return f.filename; });
+    const note = `Sent ${d.toISOString().slice(0, 16).replace('T', ' ')} to ${s.name} <${s.email}>\nAppraised value: ${money(value)}\nFIN 320 condition: ${s.fin_condition || ''}\nComments: ${s.appraiser_notes || ''}\n`;
+    fs.writeFileSync(path.join(dir, 'Sent to.txt'), note);
+    files.push('Sent to.txt');
+    db.addSent(s.id, { at: d.toISOString().slice(0, 16).replace('T', ' '), stamp, name: s.name, email: s.email, value, files });
+  } catch (e) {
+    console.error('[sent copy]', s.ref, e.message);
+  }
+}
+
+function sentHistory(s) {
+  if (!(s.sent || []).length) return '';
+  return `<section class="sent-history"><h2>Sent history (${s.sent.length})</h2><table><thead><tr><th>Sent</th><th>To</th><th>Appraised</th><th>Files</th></tr></thead><tbody>
+    ${s.sent.slice().reverse().map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(x.name)}<br><small>${esc(x.email)}</small></td><td>${money(x.value)}</td>
+      <td>${x.files.map((f) => `<a href="/admin/sub/${s.id}/sent/${encodeURIComponent(x.stamp)}/${encodeURIComponent(f)}" target="_blank">${esc(f.replace(/-VA-\d{4}-[0-9A-F]+/, '').replace(/\.pdf$/, ''))}</a>`).join('<br>')}</td></tr>`).join('')}
+  </tbody></table></section>`;
+}
+
+app.get('/admin/sub/:id/sent/:stamp/:file', (req, res) => {
+  const s = db.byId(req.params.id);
+  const entry = s && (s.sent || []).find((x) => x.stamp === req.params.stamp && x.files.includes(req.params.file));
+  if (!entry) return res.sendStatus(404);
+  res.sendFile(path.join(SENT_DIR, s.ref, entry.stamp, entry.files.find((f) => f === req.params.file)));
+});
+
 // ---------- OneDrive ----------
 function onedriveStatus(s) {
   if (!onedrive.isConnected()) return '';
@@ -559,7 +595,7 @@ app.post('/admin/sub/:id/onedrive', async (req, res) => {
   const s = db.byId(req.params.id);
   if (!s) return res.sendStatus(404);
   // For an appraisal already sent, rebuild the forms so the folder has them too.
-  const forms = s.status === 'completed' ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
+  const forms = s.status === 'completed' && !(s.sent || []).length ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
   await backup(s.id, forms, true); // full re-upload
   res.redirect(`/admin/sub/${s.id}`);
 });
@@ -595,7 +631,7 @@ app.post('/admin/onedrive/disconnect', (req, res) => { onedrive.disconnect(); re
 app.post('/admin/onedrive/sync-all', async (req, res) => {
   for (const status of ['paid', 'completed']) {
     for (const s of db.list(status)) {
-      const forms = status === 'completed' ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
+      const forms = status === 'completed' && !(s.sent || []).length ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
       backup(s.id, forms);
     }
   }
@@ -619,7 +655,8 @@ app.post('/admin/sub/:id/approve', async (req, res) => {
   // Choosing Good/Fair/Poor for the FIN 320 also updates the order's condition, so the two never disagree.
   if (req.body.condition && FIN_CONDITION[s.data.condition] !== req.body.condition) db.update(s.id, { data: { ...s.data, condition: req.body.condition } });
   db.markCompleted(s.id, value, notes, req.body.condition);
-  backup(s.id, forms);
+  keepSentCopy(db.byId(s.id), value, forms);
+  backup(s.id);
   res.redirect(`/admin?sent=${s.ref}`);
 });
 

@@ -488,3 +488,4 @@ small .badge, td .badge { display:inline-block; margin-top:4px; }
 .od-block code { background:var(--tint); padding:1px 6px; border-radius:4px; overflow-wrap:anywhere; }
 .od-block details summary { font-weight:600; cursor:pointer; }
 .link { background:none; border:0; padding:0; color:var(--accent); text-decoration:underline; cursor:pointer; font:inherit; }
+.sent-history { margin:20px 0; } .sent-history td a { white-space:nowrap; }

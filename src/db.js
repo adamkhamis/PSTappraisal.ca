@@ -70,6 +70,12 @@ module.exports = {
     const r = rows.find((x) => x.id === Number(id));
     if (r) { Object.assign(r, changes); save(); }
   },
+  // Records one sent appraisal: { at, stamp, name, email, value, files: [file names saved on the server] }.
+  addSent(id, entry) {
+    fresh();
+    const r = rows.find((x) => x.id === Number(id));
+    if (r) { r.sent = (r.sent || []).concat(entry); save(); }
+  },
   markCompleted(id, value, notes, finCondition) {
     fresh();
     const r = rows.find((x) => x.id === id);

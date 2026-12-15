@@ -113,12 +113,20 @@ async function putFile(filePath, buffer, contentType = 'application/octet-stream
 }
 
 // ---------- what goes in each order's folder ----------
+function baseFolder() {
+  return String(e().ONEDRIVE_FOLDER || (useAppFolder() ? '' : 'PST Appraisals')).split('/').map((x) => x.trim()).filter(Boolean).map(clean).join('/');
+}
+
+// Keeps using the folder an order was first saved to (so renaming the customer doesn't start a new folder),
+// unless you've since changed where orders are saved.
 function folderFor(sub) {
+  const prev = sub.onedrive && sub.onedrive.folder;
+  const base = baseFolder();
+  if (prev && (base ? prev.startsWith(base + '/') : true) && sub.onedrive.access === (useAppFolder() ? 'appfolder' : 'folder')) return prev;
   const d = sub.data;
   const vehicle = [d.year, d.make, d.model].filter(Boolean).join(' ');
   // The folder from Settings (may be nested, like "Work/PST Appraisals"), then a month folder, then the order.
-  const base = String(e().ONEDRIVE_FOLDER || (useAppFolder() ? '' : 'PST Appraisals')).split('/').map((x) => x.trim()).filter(Boolean).map(clean);
-  return [...base, clean((sub.created_at || '').slice(0, 7)), clean(`${sub.ref} - ${sub.name} - ${vehicle}`)].join('/');
+  return [base, clean((sub.created_at || '').slice(0, 7)), clean(`${sub.ref} - ${sub.name} - ${vehicle}`)].filter(Boolean).join('/');
 }
 
 function detailsText(sub) {
@@ -139,12 +147,14 @@ function detailsText(sub) {
     line('Registered with ICBC', d.registered === 'yes' ? `Yes, on ${d.registered_date}` : 'Not yet') + line('PST paid', fmt(d.pst_paid)) +
     `\nAPPRAISAL\n` + line('Appraised value', fmt(sub.appraised_value)) + line('FIN 320 condition', sub.fin_condition) + line('Appraiser comments', sub.appraiser_notes) +
     line('Internal notes', d.admin_notes) + (d.photos_by_email ? 'Photos: customer is emailing them\n' : '') +
+    ((sub.sent || []).length ? `\nSENT (${sub.sent.length})\n` + sub.sent.map((x) => `- ${x.at}: to ${x.name} <${x.email}>, appraised ${fmt(x.value)}\n`).join('') : '') +
     `\nFILES (${sub.photos.length})\n` + sub.photos.map((p) => `- ${label(p.group)}: ${p.name || p.file}\n`).join('');
 }
 
 // Saves the order folder. forms = [{ filename, content }] to add under Forms/ (after approval).
 // Photos already in this folder (listed in `done`) are skipped unless full = true.
-async function syncOrder(sub, { uploadsDir, forms = [], full = false } = {}) {
+// Every sent version saved in sentDir/<ref>/<stamp>/ goes to Forms/<stamp> - <name>/.
+async function syncOrder(sub, { uploadsDir, sentDir, forms = [], full = false } = {}) {
   const folder = folderFor(sub);
   const prev = sub.onedrive && sub.onedrive.folder === folder && !full ? new Set(sub.onedrive.done || []) : new Set();
   const done = [];
@@ -160,11 +170,22 @@ async function syncOrder(sub, { uploadsDir, forms = [], full = false } = {}) {
     if (prev.has(p.file)) continue;
     await putFile(`${folder}/Photos and documents/${box}/${name}`, fs.readFileSync(src), p.pdf ? 'application/pdf' : 'image/jpeg');
   }
-  for (const f of forms) await putFile(`${folder}/Forms/${clean(f.filename.replace(/\.pdf$/i, ''))}.pdf`, f.content, 'application/pdf');
+  for (const sent of sub.sent || []) {
+    for (const file of sent.files || []) {
+      const key = `sent:${sent.stamp}/${file}`;
+      done.push(key);
+      if (prev.has(key)) continue;
+      const src = path.join(sentDir || '', sub.ref, sent.stamp, file);
+      if (!fs.existsSync(src)) continue;
+      await putFile(`${folder}/Forms/${clean(`${sent.stamp} - ${sent.name}`)}/${clean(file.replace(/\.[^.]+$/, ''))}${path.extname(file)}`, fs.readFileSync(src), file.endsWith('.pdf') ? 'application/pdf' : 'text/plain');
+    }
+  }
+  // Older orders sent before history was kept: the current version, rebuilt.
+  for (const f of forms) await putFile(`${folder}/Forms/Current version/${clean(f.filename.replace(/\.pdf$/i, ''))}.pdf`, f.content, 'application/pdf');
   await putFile(`${folder}/Order details.txt`, Buffer.from(detailsText(sub), 'utf8'), 'text/plain');
   await putFile(`${folder}/order.json`, Buffer.from(JSON.stringify(sub, null, 2), 'utf8'), 'application/json');
   const item = await graph('GET', `${root()}:/${drivePath(folder)}`);
-  return { url: item.webUrl, folder, done };
+  return { url: item.webUrl, folder, done, access: useAppFolder() ? 'appfolder' : 'folder' };
 }
 
 // One sync at a time, so uploads don't compete and the sign-in token is only refreshed once.
