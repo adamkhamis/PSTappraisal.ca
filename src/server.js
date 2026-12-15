@@ -567,13 +567,23 @@ app.get('/admin/onedrive/connect', (req, res) => {
   res.redirect(onedrive.authUrl());
 });
 
+// An Azure app registered for "Personal Microsoft accounts only" can't sign in through /common/.
+// When Microsoft says so, switch the account type to "consumers" and start the sign-in again.
+function wrongAudience(msg) {
+  return /userAudience/i.test(msg) && /Consumer/.test(msg) && (process.env.ONEDRIVE_TENANT || 'common') === 'common';
+}
+
 app.get('/admin/onedrive/callback', async (req, res) => {
-  if (req.query.error) return res.redirect('/admin/settings?err=' + encodeURIComponent('OneDrive: ' + (req.query.error_description || req.query.error)));
+  const fail = (msg) => {
+    if (wrongAudience(msg)) { settings.save({ ONEDRIVE_TENANT: 'consumers' }); return res.redirect('/admin/onedrive/connect'); }
+    res.redirect('/admin/settings?err=' + encodeURIComponent('OneDrive: ' + msg));
+  };
+  if (req.query.error) return fail(String(req.query.error_description || req.query.error));
   try {
     await onedrive.finishSignIn(String(req.query.code || ''), String(req.query.state || ''));
     res.redirect('/admin/settings?ok=onedrive');
   } catch (e) {
-    res.redirect('/admin/settings?err=' + encodeURIComponent('OneDrive: ' + e.message));
+    fail(e.message);
   }
 });
 
