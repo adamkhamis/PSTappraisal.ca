@@ -483,3 +483,8 @@ small .badge, td .badge { display:inline-block; margin-top:4px; }
 .email-photos-box { background:#fff8e1; border:2px solid #f0dc9a; border-radius:16px; padding:28px; }
 .email-photos-box h2 { font-size:1.5rem; }
 .badge.photos-email { background:#fff3d1; color:#7a5a00; }
+.od-block { margin-top:14px; border-top:1px dashed var(--line); padding-top:14px; display:grid; gap:10px; }
+.od-block ol { margin:10px 0 0 20px; display:grid; gap:6px; font-size:.92rem; }
+.od-block code { background:var(--tint); padding:1px 6px; border-radius:4px; overflow-wrap:anywhere; }
+.od-block details summary { font-weight:600; cursor:pointer; }
+.link { background:none; border:0; padding:0; color:var(--accent); text-decoration:underline; cursor:pointer; font:inherit; }

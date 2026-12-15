@@ -1,0 +1,152 @@
+// Saves every order to your OneDrive: a folder per order with the photos, documents, the order details and,
+// once approved, the FIN 320 / certificate / FIN 355/MV. Connected once in Admin → Settings → OneDrive backup.
+//
+// Uses Microsoft Graph with your own Azure app registration (delegated "Files.ReadWrite" + "offline_access"),
+// so it works with a personal OneDrive or a work (Microsoft 365) one. The refresh token is kept in Settings.
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const settings = require('./settings');
+const UPLOAD_GROUPS = require('./uploads');
+
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+const SCOPES = 'offline_access Files.ReadWrite User.Read';
+const SMALL_UPLOAD = 4 * 1024 * 1024; // Graph's limit for a single-request upload
+const CHUNK = 320 * 1024 * 16; // 5 MiB; upload-session chunks must be multiples of 320 KiB
+
+const e = () => process.env;
+const tenant = () => e().ONEDRIVE_TENANT || 'common';
+const baseUrl = () => (e().BASE_URL || `http://localhost:${e().PORT || 3000}`).replace(/\/$/, '');
+const redirectUri = () => `${baseUrl()}/admin/onedrive/callback`;
+const isConfigured = () => Boolean(e().ONEDRIVE_CLIENT_ID && e().ONEDRIVE_CLIENT_SECRET);
+const isConnected = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN);
+
+// ---------- sign-in ----------
+const pendingStates = new Map(); // state → expiry, to check the sign-in really started here
+
+function authUrl() {
+  const state = crypto.randomBytes(16).toString('hex');
+  pendingStates.set(state, Date.now() + 15 * 60 * 1000);
+  const q = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, response_type: 'code', redirect_uri: redirectUri(), response_mode: 'query', scope: SCOPES, state, prompt: 'select_account' });
+  return `https://login.microsoftonline.com/${encodeURIComponent(tenant())}/oauth2/v2.0/authorize?${q}`;
+}
+
+async function tokenRequest(params) {
+  const body = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, client_secret: e().ONEDRIVE_CLIENT_SECRET, scope: SCOPES, ...params });
+  const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant())}/oauth2/v2.0/token`, { method: 'POST', body });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.access_token) throw new Error(json.error_description || json.error || `Microsoft sign-in failed (${res.status})`);
+  if (json.refresh_token && json.refresh_token !== e().ONEDRIVE_REFRESH_TOKEN) settings.save({ ONEDRIVE_REFRESH_TOKEN: json.refresh_token });
+  token = { value: json.access_token, expires: Date.now() + (json.expires_in - 120) * 1000 };
+  return token.value;
+}
+
+async function finishSignIn(code, state) {
+  const expires = pendingStates.get(state);
+  pendingStates.delete(state);
+  if (!expires || expires < Date.now()) throw new Error('That sign-in link expired. Please click Connect OneDrive again.');
+  await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: redirectUri() });
+  const me = await graph('GET', '/me');
+  settings.save({ ONEDRIVE_ACCOUNT: me.userPrincipalName || me.mail || me.displayName || 'connected' });
+}
+
+function disconnect() {
+  token = null;
+  settings.save({ ONEDRIVE_REFRESH_TOKEN: null, ONEDRIVE_ACCOUNT: null });
+}
+
+let token = null;
+async function accessToken() {
+  if (token && token.expires > Date.now()) return token.value;
+  if (!isConnected()) throw new Error('OneDrive isn\'t connected. Go to Admin → Settings → OneDrive backup.');
+  return tokenRequest({ grant_type: 'refresh_token', refresh_token: e().ONEDRIVE_REFRESH_TOKEN });
+}
+
+// ---------- Graph calls ----------
+async function graph(method, url, body, headers = {}) {
+  const res = await fetch(url.startsWith('http') ? url : GRAPH + url, {
+    method, body, headers: { Authorization: `Bearer ${await accessToken()}`, ...(body && !(body instanceof Buffer) ? { 'Content-Type': 'application/json' } : {}), ...headers },
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`OneDrive: ${(json.error && json.error.message) || res.status}`);
+  return json;
+}
+
+// OneDrive path segments can't contain these characters or end in a dot or space.
+const clean = (s) => String(s || '').replace(/["*:<>?/\\|#%]/g, '-').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '').slice(0, 120) || '-';
+const drivePath = (p) => p.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+
+// Uploads (or replaces) one file; missing folders are created along the way.
+async function putFile(filePath, buffer, contentType = 'application/octet-stream') {
+  if (buffer.length <= SMALL_UPLOAD) {
+    return graph('PUT', `/me/drive/root:/${drivePath(filePath)}:/content`, buffer, { 'Content-Type': contentType });
+  }
+  const session = await graph('POST', `/me/drive/root:/${drivePath(filePath)}:/createUploadSession`, JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }));
+  let result;
+  for (let start = 0; start < buffer.length; start += CHUNK) {
+    const part = buffer.subarray(start, Math.min(start + CHUNK, buffer.length));
+    const res = await fetch(session.uploadUrl, { method: 'PUT', body: part, headers: { 'Content-Range': `bytes ${start}-${start + part.length - 1}/${buffer.length}` } });
+    if (!res.ok && res.status !== 202) throw new Error(`OneDrive upload failed (${res.status})`);
+    result = await res.json().catch(() => ({}));
+  }
+  return result;
+}
+
+// ---------- what goes in each order's folder ----------
+function folderFor(sub) {
+  const d = sub.data;
+  const vehicle = [d.year, d.make, d.model].filter(Boolean).join(' ');
+  return [clean(e().ONEDRIVE_FOLDER || 'PST Appraisals'), clean((sub.created_at || '').slice(0, 7)), clean(`${sub.ref} - ${sub.name} - ${vehicle}`)].join('/');
+}
+
+function detailsText(sub) {
+  const d = sub.data;
+  const line = (label, v) => (v === undefined || v === null || v === '' ? '' : `${label}: ${v}\n`);
+  const fmt = (n) => (n ? '$' + Number(n).toLocaleString('en-CA', { minimumFractionDigits: 2 }) : '');
+  const label = (g) => (UPLOAD_GROUPS.find((x) => x.key === g || (g === 'vin' && x.key === 'vinphoto')) || {}).label || g;
+  return `ORDER ${sub.ref}\n${'='.repeat(40)}\n` +
+    line('Status', { awaiting_payment: 'Awaiting payment', paid: 'Paid, ready to review', completed: 'Appraisal sent' }[sub.status] || sub.status) +
+    line('Submitted', sub.created_at) + line('Paid', sub.paid_at) + line('Appraisal sent', sub.completed_at) +
+    line('Payment', d.payment_method === 'etransfer' ? 'e-Transfer' : 'Card (Stripe)') +
+    `\nCUSTOMER\n` + line('Name', sub.name) + line('Email', sub.email) + line('Phone', d.phone) +
+    line('Address', [d.address, d.city, d.province || 'BC', d.postal].filter(Boolean).join(', ')) +
+    `\nVEHICLE\n` + line('VIN', d.vin) + line('Year / make / model', [d.year, d.make, d.model, d.trim].filter(Boolean).join(' ')) +
+    line('Colour', d.colour) + line('Plate', d.plate) + line('Odometer', d.odometer ? `${Number(d.odometer).toLocaleString('en-CA')} ${d.odometer_unit || 'km'}` : '') +
+    line('Condition', d.condition) + line('Reported issues', [].concat(d.issues || []).join(', ')) + line('Condition notes', d.description) +
+    `\nSALE\n` + line('Purchase price', fmt(d.purchase_price)) + line('Date of sale', d.sale_date) + line('Black Book value', fmt(d.black_book)) +
+    line('Registered with ICBC', d.registered === 'yes' ? `Yes, on ${d.registered_date}` : 'Not yet') + line('PST paid', fmt(d.pst_paid)) +
+    `\nAPPRAISAL\n` + line('Appraised value', fmt(sub.appraised_value)) + line('FIN 320 condition', sub.fin_condition) + line('Appraiser comments', sub.appraiser_notes) +
+    line('Internal notes', d.admin_notes) + (d.photos_by_email ? 'Photos: customer is emailing them\n' : '') +
+    `\nFILES (${sub.photos.length})\n` + sub.photos.map((p) => `- ${label(p.group)}: ${p.name || p.file}\n`).join('');
+}
+
+// Saves the order folder. forms = [{ filename, content }] to add under Forms/ (after approval).
+// Photos already in this folder (listed in `done`) are skipped unless full = true.
+async function syncOrder(sub, { uploadsDir, forms = [], full = false } = {}) {
+  const folder = folderFor(sub);
+  const prev = sub.onedrive && sub.onedrive.folder === folder && !full ? new Set(sub.onedrive.done || []) : new Set();
+  const done = [];
+  const counts = {};
+  for (const p of sub.photos.map((x) => (typeof x === 'string' ? { file: x, group: 'vehicle', name: x } : x))) {
+    const src = path.join(uploadsDir, path.basename(p.file));
+    if (!fs.existsSync(src)) continue;
+    const box = clean((UPLOAD_GROUPS.find((x) => x.key === p.group || (p.group === 'vin' && x.key === 'vinphoto')) || {}).label || p.group);
+    counts[box] = (counts[box] || 0) + 1;
+    const ext = path.extname(p.file);
+    const name = clean(`${counts[box]} - ${path.basename(p.name || p.file, path.extname(p.name || p.file))}`) + ext;
+    done.push(p.file);
+    if (prev.has(p.file)) continue;
+    await putFile(`${folder}/Photos and documents/${box}/${name}`, fs.readFileSync(src), p.pdf ? 'application/pdf' : 'image/jpeg');
+  }
+  for (const f of forms) await putFile(`${folder}/Forms/${clean(f.filename.replace(/\.pdf$/i, ''))}.pdf`, f.content, 'application/pdf');
+  await putFile(`${folder}/Order details.txt`, Buffer.from(detailsText(sub), 'utf8'), 'text/plain');
+  await putFile(`${folder}/order.json`, Buffer.from(JSON.stringify(sub, null, 2), 'utf8'), 'application/json');
+  const item = await graph('GET', `/me/drive/root:/${drivePath(folder)}`);
+  return { url: item.webUrl, folder, done };
+}
+
+// One sync at a time, so uploads don't compete and the sign-in token is only refreshed once.
+let queue = Promise.resolve();
+const enqueue = (job) => (queue = queue.then(job, job));
+
+module.exports = { isConfigured, isConnected, authUrl, finishSignIn, disconnect, syncOrder, enqueue, folderFor, redirectUri, detailsText };

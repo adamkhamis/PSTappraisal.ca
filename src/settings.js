@@ -47,8 +47,14 @@ const GROUPS = [
     { key: 'VOIPMS_API_PASSWORD', label: 'voip.ms API password', type: 'secret', help: 'voip.ms → Main Menu → SOAP and REST/JSON API. Enable the API and allow this server\'s IP address there.' },
   ] },
 ];
+GROUPS.push({ title: 'OneDrive backup', note: 'Saves every order to your OneDrive: photos, documents, order details and the forms. Set up an app in Azure once (steps below), then click Connect OneDrive.', fields: [
+  { key: 'ONEDRIVE_CLIENT_ID', label: 'Application (client) ID', placeholder: 'From Azure → App registrations → your app → Overview' },
+  { key: 'ONEDRIVE_CLIENT_SECRET', label: 'Client secret value', type: 'secret', help: 'Azure → your app → Certificates & secrets → New client secret. Copy the Value, not the Secret ID.' },
+  { key: 'ONEDRIVE_TENANT', label: 'Account type', default: 'common', help: 'Leave as "common". Use "consumers" for a personal account only, or your directory (tenant) ID for a work account only.' },
+  { key: 'ONEDRIVE_FOLDER', label: 'Folder name in OneDrive', default: 'PST Appraisals' },
+] });
 const FIELDS = GROUPS.flatMap((g) => g.fields);
-const KEYS = new Set([...FIELDS.map((f) => f.key), 'SIGNATURE_IMAGE']);
+const KEYS = new Set([...FIELDS.map((f) => f.key), 'SIGNATURE_IMAGE', 'ONEDRIVE_REFRESH_TOKEN', 'ONEDRIVE_ACCOUNT']);
 
 let saved = {};
 

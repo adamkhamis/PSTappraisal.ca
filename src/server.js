@@ -18,7 +18,17 @@ const { notifyNewOrder, notifyPaymentProblem } = require('./notify');
 // Marks an order paid and, the first time only, emails and texts you about it.
 function paid(ref) {
   const sub = db.markPaid(ref);
-  if (sub) notifyNewOrder(sub).catch((e) => console.error('[notify]', e.message));
+  if (sub) { notifyNewOrder(sub).catch((e) => console.error('[notify]', e.message)); backup(sub.id); }
+}
+
+// Saves the order to OneDrive in the background (if connected) and records how it went on the order.
+const onedrive = require('./onedrive');
+function backup(id, forms = [], full = false) {
+  if (!onedrive.isConnected()) return Promise.resolve();
+  const when = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
+  return onedrive.enqueue(() => onedrive.syncOrder(db.byId(id), { uploadsDir: UPLOADS, forms, full }))
+    .then((r) => db.update(id, { onedrive: { ok: true, at: when(), url: r.url, folder: r.folder, done: r.done } }))
+    .catch((e) => { console.error('[onedrive]', id, e.message); db.update(id, { onedrive: { ok: false, at: when(), error: e.message } }); });
 }
 
 const PORT = process.env.PORT || 3000;
@@ -280,6 +290,7 @@ app.get('/admin/sub/:id', (req, res) => {
     ${d.admin_notes ? `<div class="admin-notes"><b>Internal notes</b><p>${esc(d.admin_notes)}</p></div>` : ''}
     <h1>${esc(vehicle(d))} <span class="badge ${s.status}">${STATUS_LABEL[s.status]}</span></h1>
     ${req.query.err ? `<p class="warn">${esc(req.query.err)}</p>` : ''}
+    ${onedriveStatus(s)}
     ${d.photos_by_email ? `<p class="admin-notes"><b>Photos coming by email.</b> The customer chose to email their photos. When they arrive, add them with <a href="/admin/sub/${s.id}/edit">Edit order / add photos</a>.</p>` : ''}
     ${d.payment_method === 'etransfer' ? `<p class="muted">Created in the admin portal · payment by e-Transfer (${esc(etransferAmount())})</p>` : ''}
     <p class="muted">${esc(s.ref)} · submitted ${esc(s.created_at)}${s.paid_at ? ' · paid ' + esc(s.paid_at) : ''}${s.completed_at ? ' · sent ' + esc(s.completed_at) : ''}</p>
@@ -344,6 +355,7 @@ app.post('/admin/sub/:id/mark-paid', (req, res) => {
   const s = db.byId(req.params.id);
   if (!s) return res.sendStatus(404);
   db.markPaid(s.ref); // no new-order alert: you created or already know about this order
+  backup(s.id);
   res.redirect(`/admin?received=${s.ref}`);
 });
 
@@ -449,6 +461,7 @@ app.post('/admin/new', (req, res) => {
     const sub = db.create({ name: name.trim(), email: email.trim(), data, photos: uploadedFiles(req.files || {}) });
     if (payment_status === 'received') {
       db.markPaid(sub.ref);
+      backup(sub.id);
     } else if (send_instructions) {
       const etEmail = process.env.ETRANSFER_EMAIL || 'support@pstappraisal.ca';
       const company = process.env.COMPANY_NAME || 'PST Appraisal BC';
@@ -525,8 +538,56 @@ app.post('/admin/sub/:id/edit', (req, res) => {
     // Changing the condition here also resets the FIN 320 Good/Fair/Poor box to match it.
     if (cleaned.data.condition !== s.data.condition) changes.fin_condition = null;
     db.update(s.id, changes);
+    backup(s.id);
     res.redirect(`/admin/sub/${s.id}?saved=1`);
   });
+});
+
+// ---------- OneDrive ----------
+function onedriveStatus(s) {
+  if (!onedrive.isConnected()) return '';
+  const o = s.onedrive;
+  const btn = `<form method="post" action="/admin/sub/${s.id}/onedrive" style="display:inline"><button type="submit" class="link">${o ? 'Sync again' : 'Save to OneDrive now'}</button></form>`;
+  if (!o) return `<p class="muted">OneDrive: not saved yet. ${btn}</p>`;
+  if (o.ok) return `<p class="muted">OneDrive: saved ${esc(o.at)}${o.url ? ` · <a href="${esc(o.url)}" target="_blank" rel="noopener">Open folder</a>` : ''} · ${btn}</p>`;
+  return `<p class="warn">OneDrive: couldn't save (${esc(o.error)}). ${btn}</p>`;
+}
+
+app.post('/admin/sub/:id/onedrive', async (req, res) => {
+  const s = db.byId(req.params.id);
+  if (!s) return res.sendStatus(404);
+  // For an appraisal already sent, rebuild the forms so the folder has them too.
+  const forms = s.status === 'completed' ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
+  await backup(s.id, forms, true); // full re-upload
+  res.redirect(`/admin/sub/${s.id}`);
+});
+
+app.get('/admin/onedrive/connect', (req, res) => {
+  if (!onedrive.isConfigured()) return res.redirect('/admin/settings?err=' + encodeURIComponent('Enter the OneDrive application ID and client secret, click Save settings, then Connect OneDrive.'));
+  res.redirect(onedrive.authUrl());
+});
+
+app.get('/admin/onedrive/callback', async (req, res) => {
+  if (req.query.error) return res.redirect('/admin/settings?err=' + encodeURIComponent('OneDrive: ' + (req.query.error_description || req.query.error)));
+  try {
+    await onedrive.finishSignIn(String(req.query.code || ''), String(req.query.state || ''));
+    res.redirect('/admin/settings?ok=onedrive');
+  } catch (e) {
+    res.redirect('/admin/settings?err=' + encodeURIComponent('OneDrive: ' + e.message));
+  }
+});
+
+app.post('/admin/onedrive/disconnect', (req, res) => { onedrive.disconnect(); res.redirect('/admin/settings?ok=saved'); });
+
+// Saves every existing order to OneDrive (e.g. right after connecting).
+app.post('/admin/onedrive/sync-all', async (req, res) => {
+  for (const status of ['paid', 'completed']) {
+    for (const s of db.list(status)) {
+      const forms = status === 'completed' ? await buildAttachments(s, s.appraised_value, s.appraiser_notes || '', s.fin_condition).catch(() => []) : [];
+      backup(s.id, forms);
+    }
+  }
+  res.redirect('/admin/settings?ok=syncall');
 });
 
 app.post('/admin/sub/:id/approve', async (req, res) => {
@@ -535,8 +596,10 @@ app.post('/admin/sub/:id/approve', async (req, res) => {
   const value = toNumber(req.body.value);
   if (!(value > 0)) return res.status(400).send('Enter a valid appraised value.');
   const notes = req.body.notes ?? s.appraiser_notes ?? '';
+  let forms;
   try {
-    await sendAppraisal(s, money(value), await buildAttachments(s, value, notes, req.body.condition), s.data.registered === 'yes' ? refundEstimate(s, value) : 0);
+    forms = await buildAttachments(s, value, notes, req.body.condition);
+    await sendAppraisal(s, money(value), forms, s.data.registered === 'yes' ? refundEstimate(s, value) : 0);
   } catch (e) {
     console.error(e);
     return res.status(500).send(layout('Error', `<p class="warn">Email failed: ${esc(e.message)}</p><p><a href="/admin/sub/${s.id}">Back</a></p>`));
@@ -544,6 +607,7 @@ app.post('/admin/sub/:id/approve', async (req, res) => {
   // Choosing Good/Fair/Poor for the FIN 320 also updates the order's condition, so the two never disagree.
   if (req.body.condition && FIN_CONDITION[s.data.condition] !== req.body.condition) db.update(s.id, { data: { ...s.data, condition: req.body.condition } });
   db.markCompleted(s.id, value, notes, req.body.condition);
+  backup(s.id, forms);
   res.redirect(`/admin?sent=${s.ref}`);
 });
 
@@ -558,6 +622,25 @@ const signatureUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => cb(null, ['image/png', 'image/jpeg'].includes(file.mimetype)),
 });
+
+function onedriveSettingsBlock() {
+  const e = process.env;
+  const status = onedrive.isConnected()
+    ? `<p class="flash">Connected to <b>${esc(e.ONEDRIVE_ACCOUNT || 'OneDrive')}</b>. Orders are saved to <b>${esc(e.ONEDRIVE_FOLDER || 'PST Appraisals')}</b>.</p>
+       <div class="row-btns"><button type="submit" form="od-sync-all" class="secondary">Save all existing orders to OneDrive</button><button type="submit" form="od-disconnect" class="secondary">Disconnect</button></div>`
+    : `<p><a class="btn-link" href="/admin/onedrive/connect">Connect OneDrive</a> <span class="muted">Save the ID and secret first.</span></p>`;
+  return `<div class="od-block">${status}
+    <details><summary>How to set up the Azure app (one time, about 5 minutes)</summary><ol>
+      <li>Go to <b>portal.azure.com</b> → <b>App registrations</b> → <b>New registration</b>.</li>
+      <li>Name: <b>PST Appraisal OneDrive</b>. Supported account types: <b>Accounts in any organizational directory and personal Microsoft accounts</b>.</li>
+      <li>Redirect URI: platform <b>Web</b>, address <code>${esc(onedrive.redirectUri())}</code>. Click <b>Register</b>.</li>
+      <li>Copy the <b>Application (client) ID</b> into the box above.</li>
+      <li><b>Certificates &amp; secrets</b> → <b>New client secret</b> (24 months) → copy the <b>Value</b> into the box above.</li>
+      <li><b>API permissions</b> → <b>Add a permission</b> → <b>Microsoft Graph</b> → <b>Delegated</b>: tick <b>Files.ReadWrite</b>, <b>offline_access</b> and <b>User.Read</b>.</li>
+      <li>Click <b>Save settings</b> here, then <b>Connect OneDrive</b> and sign in with the Microsoft account whose OneDrive you want to use.</li>
+    </ol><p class="muted">The client secret expires (24 months at most). Set a reminder to make a new one and paste it here before then.</p></details>
+  </div>`;
+}
 
 function settingsPage(flash = '') {
   const e = process.env;
@@ -582,12 +665,15 @@ function settingsPage(flash = '') {
     <form method="post" action="/admin/settings" enctype="multipart/form-data" class="settings">
       ${settings.GROUPS.map((g) => `<section class="set-group"><h2>${esc(g.title)}</h2>${g.note ? `<p class="muted">${esc(g.note)}</p>` : ''}
         <div class="set-grid">${g.fields.map(field).join('')}</div>
+        ${g.title === 'OneDrive backup' ? onedriveSettingsBlock() : ''}
         ${g.title === 'Your details on the FIN 320' ? `<div class="sig-row"><label for="sig">Signature (stamped on the FIN 320 and certificate)
           <input id="sig" name="signature" type="file" accept="image/png,image/jpeg"><small>A PNG with a transparent background looks best.</small></label>
           ${sig ? `<img src="/admin/settings/signature?${Date.now()}" alt="Saved signature" class="sig-preview">` : '<span class="pill">No signature yet</span>'}</div>` : ''}
       </section>`).join('')}
       <div class="set-actions"><button type="submit">Save settings</button></div>
     </form>
+    <form id="od-sync-all" method="post" action="/admin/onedrive/sync-all"></form>
+    <form id="od-disconnect" method="post" action="/admin/onedrive/disconnect"></form>
     <section class="set-group"><h2>Sample forms</h2>
       <p class="muted">See the forms filled in with your saved details and an example customer. Save your changes first. Nothing is sent.</p>
       <div class="row-btns">
@@ -607,7 +693,7 @@ function settingsPage(flash = '') {
 }
 
 app.get('/admin/settings', (req, res) => {
-  const msg = { saved: 'Settings saved.', email: 'Test email sent. Check your inbox.', sms: 'Test text sent.' }[req.query.ok];
+  const msg = { saved: 'Settings saved.', email: 'Test email sent. Check your inbox.', sms: 'Test text sent.', onedrive: 'OneDrive connected. New orders will be saved there automatically.', syncall: 'Saving all existing orders to OneDrive in the background. Each order page shows when it\'s done.' }[req.query.ok];
   res.send(settingsPage(msg ? `<p class="flash">${msg}</p>` : req.query.err ? `<p class="warn">${esc(req.query.err)}</p>` : ''));
 });
 

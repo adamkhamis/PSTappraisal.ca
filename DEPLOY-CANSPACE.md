@@ -68,6 +68,13 @@ Go to `https://pstappraisal.ca/admin/settings` and fill in your FIN 320 details,
 Stripe, email and voip.ms details. Click **Save settings**, then use **Send a test email** and **Send a test text**.
 Changes apply immediately; no restart needed.
 
+## 6b. OneDrive backup (optional)
+Every paid order gets a folder in your OneDrive (`PST Appraisals/<year-month>/<order> - <name> - <vehicle>`)
+with the photos and documents, `Order details.txt`, `order.json` and, once approved, the FIN 320, certificate
+and FIN 355/MV. Set it up in **Admin → Settings → OneDrive backup**. The page lists the Azure steps and the exact
+redirect address to use. Your hosting must allow outgoing connections to `login.microsoftonline.com` and
+`graph.microsoft.com`.
+
 ## 7. Test it
 - Visit https://pstappraisal.ca, place an order with a Stripe test card first if you like (use test keys), check it appears at https://pstappraisal.ca/admin, approve it, and confirm the email arrives.
 
