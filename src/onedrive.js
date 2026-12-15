@@ -1,8 +1,12 @@
 // Saves every order to your OneDrive: a folder per order with the photos, documents, the order details and,
 // once approved, the FIN 320 / certificate / FIN 355/MV. Connected once in Admin → Settings → OneDrive backup.
 //
-// Uses Microsoft Graph with your own Azure app registration (delegated "Files.ReadWrite" + "offline_access"),
-// so it works with a personal OneDrive or a work (Microsoft 365) one. The refresh token is kept in Settings.
+// Uses Microsoft Graph with your own Azure app registration. Two ways to choose in Settings:
+// - "appfolder" (default): permission Files.ReadWrite.AppFolder. The app can only reach its own folder,
+//   OneDrive → Apps → <app name>; Microsoft enforces that.
+// - "folder": saves into a folder you name, e.g. "Work/PST Appraisals". Needs Files.ReadWrite, which
+//   Microsoft grants for the whole OneDrive; this code only ever writes inside that folder.
+// Works with a personal OneDrive or a work (Microsoft 365) one. The refresh token is kept in Settings.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -10,7 +14,10 @@ const settings = require('./settings');
 const UPLOAD_GROUPS = require('./uploads');
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-const SCOPES = 'offline_access Files.ReadWrite User.Read';
+const useAppFolder = () => (process.env.ONEDRIVE_ACCESS || 'appfolder') !== 'folder';
+const scopes = () => `offline_access ${useAppFolder() ? 'Files.ReadWrite.AppFolder' : 'Files.ReadWrite'} User.Read`;
+// Where paths start: the app's own folder, or the top of your OneDrive (then ONEDRIVE_FOLDER comes first).
+const root = () => (useAppFolder() ? '/me/drive/special/approot' : '/me/drive/root');
 const SMALL_UPLOAD = 4 * 1024 * 1024; // Graph's limit for a single-request upload
 const CHUNK = 320 * 1024 * 16; // 5 MiB; upload-session chunks must be multiples of 320 KiB
 
@@ -19,7 +26,9 @@ const tenant = () => e().ONEDRIVE_TENANT || 'common';
 const baseUrl = () => (e().BASE_URL || `http://localhost:${e().PORT || 3000}`).replace(/\/$/, '');
 const redirectUri = () => `${baseUrl()}/admin/onedrive/callback`;
 const isConfigured = () => Boolean(e().ONEDRIVE_CLIENT_ID && e().ONEDRIVE_CLIENT_SECRET);
-const isConnected = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN);
+// Changing "Where to save" changes the permission, so it needs a new sign-in.
+const isConnected = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN) && (e().ONEDRIVE_CONNECTED_ACCESS || 'appfolder') === ((e().ONEDRIVE_ACCESS || 'appfolder') === 'folder' ? 'folder' : 'appfolder');
+const needsReconnect = () => isConfigured() && Boolean(e().ONEDRIVE_REFRESH_TOKEN) && !isConnected();
 
 // ---------- sign-in ----------
 const pendingStates = new Map(); // state → expiry, to check the sign-in really started here
@@ -27,12 +36,12 @@ const pendingStates = new Map(); // state → expiry, to check the sign-in reall
 function authUrl() {
   const state = crypto.randomBytes(16).toString('hex');
   pendingStates.set(state, Date.now() + 15 * 60 * 1000);
-  const q = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, response_type: 'code', redirect_uri: redirectUri(), response_mode: 'query', scope: SCOPES, state, prompt: 'select_account' });
+  const q = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, response_type: 'code', redirect_uri: redirectUri(), response_mode: 'query', scope: scopes(), state, prompt: 'select_account' });
   return `https://login.microsoftonline.com/${encodeURIComponent(tenant())}/oauth2/v2.0/authorize?${q}`;
 }
 
 async function tokenRequest(params) {
-  const body = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, client_secret: e().ONEDRIVE_CLIENT_SECRET, scope: SCOPES, ...params });
+  const body = new URLSearchParams({ client_id: e().ONEDRIVE_CLIENT_ID, client_secret: e().ONEDRIVE_CLIENT_SECRET, scope: scopes(), ...params });
   const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant())}/oauth2/v2.0/token`, { method: 'POST', body });
   const json = await res.json().catch(() => ({}));
   if (!res.ok || !json.access_token) throw new Error(json.error_description || json.error || `Microsoft sign-in failed (${res.status})`);
@@ -47,12 +56,13 @@ async function finishSignIn(code, state) {
   if (!expires || expires < Date.now()) throw new Error('That sign-in link expired. Please click Connect OneDrive again.');
   await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: redirectUri() });
   const me = await graph('GET', '/me');
-  settings.save({ ONEDRIVE_ACCOUNT: me.userPrincipalName || me.mail || me.displayName || 'connected' });
+  const appFolder = useAppFolder() ? await graph('GET', root()) : {}; // creates the app folder the first time
+  settings.save({ ONEDRIVE_ACCOUNT: me.userPrincipalName || me.mail || me.displayName || 'connected', ONEDRIVE_APP_FOLDER: appFolder.name || '', ONEDRIVE_CONNECTED_ACCESS: useAppFolder() ? 'appfolder' : 'folder' });
 }
 
 function disconnect() {
   token = null;
-  settings.save({ ONEDRIVE_REFRESH_TOKEN: null, ONEDRIVE_ACCOUNT: null });
+  settings.save({ ONEDRIVE_REFRESH_TOKEN: null, ONEDRIVE_ACCOUNT: null, ONEDRIVE_APP_FOLDER: null, ONEDRIVE_CONNECTED_ACCESS: null });
 }
 
 let token = null;
@@ -79,9 +89,9 @@ const drivePath = (p) => p.split('/').map((seg) => encodeURIComponent(seg)).join
 // Uploads (or replaces) one file; missing folders are created along the way.
 async function putFile(filePath, buffer, contentType = 'application/octet-stream') {
   if (buffer.length <= SMALL_UPLOAD) {
-    return graph('PUT', `/me/drive/root:/${drivePath(filePath)}:/content`, buffer, { 'Content-Type': contentType });
+    return graph('PUT', `${root()}:/${drivePath(filePath)}:/content`, buffer, { 'Content-Type': contentType });
   }
-  const session = await graph('POST', `/me/drive/root:/${drivePath(filePath)}:/createUploadSession`, JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }));
+  const session = await graph('POST', `${root()}:/${drivePath(filePath)}:/createUploadSession`, JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }));
   let result;
   for (let start = 0; start < buffer.length; start += CHUNK) {
     const part = buffer.subarray(start, Math.min(start + CHUNK, buffer.length));
@@ -96,7 +106,9 @@ async function putFile(filePath, buffer, contentType = 'application/octet-stream
 function folderFor(sub) {
   const d = sub.data;
   const vehicle = [d.year, d.make, d.model].filter(Boolean).join(' ');
-  return [clean(e().ONEDRIVE_FOLDER || 'PST Appraisals'), clean((sub.created_at || '').slice(0, 7)), clean(`${sub.ref} - ${sub.name} - ${vehicle}`)].join('/');
+  // The folder from Settings (may be nested, like "Work/PST Appraisals"), then a month folder, then the order.
+  const base = String(e().ONEDRIVE_FOLDER || (useAppFolder() ? '' : 'PST Appraisals')).split('/').map((x) => x.trim()).filter(Boolean).map(clean);
+  return [...base, clean((sub.created_at || '').slice(0, 7)), clean(`${sub.ref} - ${sub.name} - ${vehicle}`)].join('/');
 }
 
 function detailsText(sub) {
@@ -141,7 +153,7 @@ async function syncOrder(sub, { uploadsDir, forms = [], full = false } = {}) {
   for (const f of forms) await putFile(`${folder}/Forms/${clean(f.filename.replace(/\.pdf$/i, ''))}.pdf`, f.content, 'application/pdf');
   await putFile(`${folder}/Order details.txt`, Buffer.from(detailsText(sub), 'utf8'), 'text/plain');
   await putFile(`${folder}/order.json`, Buffer.from(JSON.stringify(sub, null, 2), 'utf8'), 'application/json');
-  const item = await graph('GET', `/me/drive/root:/${drivePath(folder)}`);
+  const item = await graph('GET', `${root()}:/${drivePath(folder)}`);
   return { url: item.webUrl, folder, done };
 }
 
@@ -149,4 +161,4 @@ async function syncOrder(sub, { uploadsDir, forms = [], full = false } = {}) {
 let queue = Promise.resolve();
 const enqueue = (job) => (queue = queue.then(job, job));
 
-module.exports = { isConfigured, isConnected, authUrl, finishSignIn, disconnect, syncOrder, enqueue, folderFor, redirectUri, detailsText };
+module.exports = { isConfigured, isConnected, needsReconnect, authUrl, finishSignIn, disconnect, syncOrder, enqueue, folderFor, redirectUri, detailsText };

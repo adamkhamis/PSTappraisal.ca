@@ -47,14 +47,18 @@ const GROUPS = [
     { key: 'VOIPMS_API_PASSWORD', label: 'voip.ms API password', type: 'secret', help: 'voip.ms → Main Menu → SOAP and REST/JSON API. Enable the API and allow this server\'s IP address there.' },
   ] },
 ];
-GROUPS.push({ title: 'OneDrive backup', note: 'Saves every order to your OneDrive: photos, documents, order details and the forms. Set up an app in Azure once (steps below), then click Connect OneDrive.', fields: [
+GROUPS.push({ title: 'OneDrive backup', note: 'Saves every order to a folder in your OneDrive: photos, documents, order details and the forms. Set up an app in Azure once (steps below), choose where to save, then click Connect OneDrive.', fields: [
   { key: 'ONEDRIVE_CLIENT_ID', label: 'Application (client) ID', placeholder: 'From Azure → App registrations → your app → Overview' },
   { key: 'ONEDRIVE_CLIENT_SECRET', label: 'Client secret value', type: 'secret', help: 'Azure → your app → Certificates & secrets → New client secret. Copy the Value, not the Secret ID.' },
   { key: 'ONEDRIVE_TENANT', label: 'Account type', default: 'common', help: 'Leave as "common". Use "consumers" for a personal account only, or your directory (tenant) ID for a work account only.' },
-  { key: 'ONEDRIVE_FOLDER', label: 'Folder name in OneDrive', default: 'PST Appraisals' },
+  { key: 'ONEDRIVE_ACCESS', label: 'Where to save', type: 'select', default: 'appfolder', options: [
+    ['appfolder', 'App folder only: OneDrive → Apps → (app name). The app can\'t see anything else.'],
+    ['folder', 'A folder I choose, e.g. Work/PST Appraisals. Needs access to your whole OneDrive.'],
+  ] },
+  { key: 'ONEDRIVE_FOLDER', label: 'Folder', placeholder: 'Work/PST Appraisals', help: 'With "A folder I choose": the folder path from the top of your OneDrive, e.g. Work/PST Appraisals. With "App folder only": an optional sub-folder inside the app folder.' },
 ] });
 const FIELDS = GROUPS.flatMap((g) => g.fields);
-const KEYS = new Set([...FIELDS.map((f) => f.key), 'SIGNATURE_IMAGE', 'ONEDRIVE_REFRESH_TOKEN', 'ONEDRIVE_ACCOUNT']);
+const KEYS = new Set([...FIELDS.map((f) => f.key), 'SIGNATURE_IMAGE', 'ONEDRIVE_REFRESH_TOKEN', 'ONEDRIVE_ACCOUNT', 'ONEDRIVE_APP_FOLDER', 'ONEDRIVE_CONNECTED_ACCESS']);
 
 let saved = {};
 

@@ -626,9 +626,13 @@ const signatureUpload = multer({
 function onedriveSettingsBlock() {
   const e = process.env;
   const status = onedrive.isConnected()
-    ? `<p class="flash">Connected to <b>${esc(e.ONEDRIVE_ACCOUNT || 'OneDrive')}</b>. Orders are saved to <b>${esc(e.ONEDRIVE_FOLDER || 'PST Appraisals')}</b>.</p>
+    ? `<p class="flash">Connected to <b>${esc(e.ONEDRIVE_ACCOUNT || 'OneDrive')}</b>. Orders are saved in <b>${(e.ONEDRIVE_ACCESS || 'appfolder') === 'folder'
+        ? `OneDrive → ${esc(String(e.ONEDRIVE_FOLDER || 'PST Appraisals').split('/').map((x) => x.trim()).filter(Boolean).join(' → '))}</b>.`
+        : `OneDrive → Apps → ${esc(e.ONEDRIVE_APP_FOLDER || 'your app\'s folder')}${e.ONEDRIVE_FOLDER ? ' → ' + esc(e.ONEDRIVE_FOLDER) : ''}</b>. The app can't see anything else in your OneDrive.`}</p>
        <div class="row-btns"><button type="submit" form="od-sync-all" class="secondary">Save all existing orders to OneDrive</button><button type="submit" form="od-disconnect" class="secondary">Disconnect</button></div>`
-    : `<p><a class="btn-link" href="/admin/onedrive/connect">Connect OneDrive</a> <span class="muted">Save the ID and secret first.</span></p>`;
+    : onedrive.needsReconnect()
+      ? `<p class="warn">You changed "Where to save", which needs a different permission. Click Connect OneDrive again to approve it.</p><p><a class="btn-link" href="/admin/onedrive/connect">Connect OneDrive</a></p>`
+      : `<p><a class="btn-link" href="/admin/onedrive/connect">Connect OneDrive</a> <span class="muted">Save the ID, secret and where to save first.</span></p>`;
   return `<div class="od-block">${status}
     <details><summary>How to set up the Azure app (one time, about 5 minutes)</summary><ol>
       <li>Go to <b>portal.azure.com</b> → <b>App registrations</b> → <b>New registration</b>.</li>
@@ -636,7 +640,7 @@ function onedriveSettingsBlock() {
       <li>Redirect URI: platform <b>Web</b>, address <code>${esc(onedrive.redirectUri())}</code>. Click <b>Register</b>.</li>
       <li>Copy the <b>Application (client) ID</b> into the box above.</li>
       <li><b>Certificates &amp; secrets</b> → <b>New client secret</b> (24 months) → copy the <b>Value</b> into the box above.</li>
-      <li><b>API permissions</b> → <b>Add a permission</b> → <b>Microsoft Graph</b> → <b>Delegated</b>: tick <b>Files.ReadWrite</b>, <b>offline_access</b> and <b>User.Read</b>.</li>
+      <li><b>API permissions</b> → <b>Add a permission</b> → <b>Microsoft Graph</b> → <b>Delegated permissions</b>: tick <b>offline_access</b>, <b>User.Read</b>, and <b>Files.ReadWrite.AppFolder</b> for "App folder only", or <b>Files.ReadWrite</b> for "A folder I choose". Don't add Files.ReadWrite.All.</li>
       <li>Click <b>Save settings</b> here, then <b>Connect OneDrive</b> and sign in with the Microsoft account whose OneDrive you want to use.</li>
     </ol><p class="muted">The client secret expires (24 months at most). Set a reminder to make a new one and paste it here before then.</p></details>
   </div>`;
@@ -652,6 +656,9 @@ function settingsPage(flash = '') {
       return `<label for="${id}"><span>${esc(f.label)} <span class="pill ${isSet ? 'on' : ''}">${isSet ? 'Saved' : 'Not set'}</span></span>
         <input id="${id}" name="${f.key}" type="password" autocomplete="new-password" placeholder="${isSet ? 'Leave blank to keep the saved one' : ''}">${help}
         ${isSet ? `<span class="clear"><input type="checkbox" name="clear_${f.key}" id="clear-${f.key}"><label for="clear-${f.key}">Remove</label></span>` : ''}</label>`;
+    }
+    if (f.type === 'select') {
+      return `<label for="${id}" class="span2">${esc(f.label)}<select id="${id}" name="${f.key}">${f.options.map(([v, t]) => `<option value="${esc(v)}" ${(e[f.key] || f.default) === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>${help}</label>`;
     }
     const value = f.type === 'money' ? (Number(e[f.key] || 0) / 100).toFixed(2) : (e[f.key] || '');
     const type = f.type === 'money' || f.type === 'number' ? 'number' : f.type === 'email' ? 'text' : 'text';

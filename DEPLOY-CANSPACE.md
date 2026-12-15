@@ -69,8 +69,12 @@ Stripe, email and voip.ms details. Click **Save settings**, then use **Send a te
 Changes apply immediately; no restart needed.
 
 ## 6b. OneDrive backup (optional)
-Every paid order gets a folder in your OneDrive (`PST Appraisals/<year-month>/<order> - <name> - <vehicle>`)
-with the photos and documents, `Order details.txt`, `order.json` and, once approved, the FIN 320, certificate
+Every paid order gets its own folder (`<year-month>/<order> - <name> - <vehicle>`) in either:
+- **App folder only** (`OneDrive/Apps/<Azure app name>`): permission `Files.ReadWrite.AppFolder`, so the app can't reach anything else; or
+- **A folder you choose**, e.g. `Work/PST Appraisals`: permission `Files.ReadWrite`, which Microsoft grants for the whole OneDrive (the app only writes in that folder).
+
+Each order folder has
+the photos and documents, `Order details.txt`, `order.json` and, once approved, the FIN 320, certificate
 and FIN 355/MV. Set it up in **Admin → Settings → OneDrive backup**. The page lists the Azure steps and the exact
 redirect address to use. Your hosting must allow outgoing connections to `login.microsoftonline.com` and
 `graph.microsoft.com`.
